@@ -35,7 +35,7 @@ premium and let time decay work, with stops that cap any one leg's damage:
   everything and halts, protecting the remaining daily splits.
 - **Activity gates covered** — every race order is tagged
   `mf1.<commit8>.<n>`; a fill-pace check adds tiny ETH option round trips
-  late in the race if fills fall behind the pace needed for 14 by the
+  late in the race if fills fall behind the pace needed for 22 by the
   deadline (gate is 10). Everything flattens before the deadline.
 
 Quotes come from Deribit's public ticker/index API and Yahoo Finance's

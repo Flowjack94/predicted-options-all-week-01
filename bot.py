@@ -73,7 +73,7 @@ STRIKE_PROXIMITY = 0.025
 MAX_ENTRIES_PER_LEG = 3
 REENTRY_COOLDOWN_SEC = 12 * 3600
 CIRCUIT_BREAKER_FRAC = 0.008
-TARGET_FILLS = 14
+TARGET_FILLS = 22
 
 OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 
@@ -227,6 +227,21 @@ class Venue:
             body["limit_price"] = limit_price
         result = self._call("POST", "/v1/orders", body)
         order = result.get("order", result)
+        # Options fills land asynchronously (~0.5s after acceptance):
+        # poll the order list so filled_qty is real before deciding.
+        for _ in range(8):
+            if float(order.get("filled_qty") or 0) > 0 or order.get("status") in (
+                    "filled", "rejected", "cancelled", "expired"):
+                break
+            time.sleep(1.0)
+            try:
+                listing = self._call("GET", "/v1/orders")
+            except RuntimeError:
+                break
+            for row in listing.get("items", []):
+                if row.get("client_order_id") == tag:
+                    order = row
+                    break
         filled = float(order.get("filled_qty") or 0)
         if filled > 0:
             self.state["fills"] = int(self.state.get("fills", 0)) + 1
@@ -402,10 +417,10 @@ def pace_probes(venue: Venue, state: dict, now: datetime) -> None:
     """Tiny ETH round trips if fills lag the pace needed for TARGET_FILLS."""
     fills = int(state.get("fills", 0))
     hours_left = (RACE_END - now).total_seconds() / 3600.0
-    if fills >= TARGET_FILLS or hours_left > 36:
+    if fills >= TARGET_FILLS or hours_left > 72:
         return
     spot = deribit_index("ETH")
-    strike = round_to_step(spot * 1.12, 100)
+    strike = round_to_step(spot * 1.20, 100)
     symbol = deribit_symbol("ETH_USDC", strike, "C")
     if symbol in state["legs"] or not venue.instrument_ok(symbol):
         return
@@ -427,6 +442,36 @@ def run_once(venue: Venue, state: dict, state_path: str) -> None:
               flush=True)
         state["halted"] = True
         flatten = True
+    # Reconcile: adopt any open option position the state does not know
+    # (e.g. after a restart), drop legs whose position is gone.
+    for symbol, row in positions.items():
+        if symbol not in state["legs"] and is_option_symbol(symbol):
+            qty = abs(float(row.get("qty") or 0))
+            kind = symbol[-1] if symbol[-1] in "CP" else "P"
+            strike = 0.0
+            if "_USDC-" in symbol:
+                strike = float(symbol.split("-")[2])
+                leg_key = symbol.split("_")[0] + "-" + kind
+                venue_name = "deribit"
+                decimals = DERIBIT_LEGS[symbol.split("_")[0]][5]
+            else:
+                strike = int(symbol[-8:]) / 1000.0
+                leg_key = "SPY-P"
+                venue_name = "spy"
+                decimals = 0
+            state["legs"][symbol] = {
+                "leg": leg_key, "kind": kind, "strike": strike, "qty": qty,
+                "decimals": decimals,
+                "entry_premium": float(row.get("avg_cost") or 0),
+                "opened_at": time.time(), "venue": venue_name,
+            }
+            print(f"ADOPT {symbol} qty={qty} avg_cost={row.get('avg_cost')}",
+                  flush=True)
+    for symbol in list(state["legs"]):
+        if symbol not in positions:
+            print(f"DROP stale leg {symbol} (no position)", flush=True)
+            state["last_close"][state["legs"][symbol]["leg"]] = time.time()
+            del state["legs"][symbol]
     spots = {}
     for coin in DERIBIT_LEGS:
         try:
